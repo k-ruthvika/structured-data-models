@@ -5,21 +5,35 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
-from contextlib import ContextDecorator
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from functools import partial
 from typing import Any, ClassVar, Literal, cast
 
 import torch
 from torch import Tensor
 from torch.nn import Identity, Linear, ModuleDict
 
-from sdm import Recipe, RelatedTables, Stype, TableTensor, Task, TaskLike
-from sdm.cache import Cache
+from sdm import (
+    Recipe,
+    RelatedTables,
+    Stype,
+    TableTensor,
+    Task,
+    TaskLike,
+)
+from sdm.cache import Cache, _mark_dynamic
 from sdm.models import ECOC, ICLModel
 from sdm.models._huggingface import download_checkpoint
+from sdm.models.base.compile import (
+    compile_component,
+    compile_features,
+    repeat_single_rows,
+)
+from sdm.models.base.icl import _transform_output
 from sdm.models.kumo.tabular.icl import ICLBlock
 from sdm.models.kumo.tabular.recipe import default_recipe
 from sdm.models.kumo.tabular.row_embedding import RowEmbedding
+from sdm.processing.execution import RecipeExecution
 
 MODEL_KWARGS: dict[str, dict[str, Any]] = {
     "small": {
@@ -176,24 +190,73 @@ class KumoTabular(ICLModel):
         """  # noqa: D212
         return default_recipe()
 
-    def _default_dynamic_dims(self) -> tuple[int, ...]:
-        # Mark the rows (`-2`) of the query as dynamic, and with them the rows
-        # of the context that `fit` saved.
-        return (-2,)
+    def _compile_predict(
+        self,
+        dynamic_dims: tuple[int, ...] = (-2, -1),
+        **kwargs: Any,
+    ) -> Callable[..., TableTensor]:
+        r"""Compile components of :meth:`predict` using :func:`torch.compile`.
 
-    def _dynamic_compile_patches(self) -> list[ContextDecorator]:
-        return [
-            torch._dynamo.config.patch(
-                # Keep the marks on buffers, such as those of `RankGaussian`.
-                force_parameter_static_shapes=False,
-                # Avoid a failure of PyTorch 2.14.1 on CUDA when the copies of
-                # the cache to the device join the graph.
-                inline_single_use_invoke_subgraph=False,
+        :meth:`predict` itself runs as plain Python and calls three compiled
+        components, see :mod:`sdm.models.base.compile`:
+
+        * the tensor ops of the feature processors, with all sizes dynamic,
+          see :func:`~sdm.models.base.compile.compile_features`.
+        * the model of a task, once per estimator batch, with the sizes
+          along ``dynamic_dims`` and the number of estimators of a batch
+          dynamic, and all others static.
+        * the output step of regression, with all sizes dynamic.
+
+        The names and order of the columns and of the classes stay outside of
+        the graphs, which therefore serve later fits on other tables. Another
+        number of estimators compiles other graphs of the feature processors
+        and of the output step. A query of one row is repeated, and one
+        without rows runs uncompiled.
+
+        Args:
+            dynamic_dims: The dimensions of the query, ``[R, D]``, that are
+                dynamic in the model: ``-2`` for the rows, of the query and
+                of the context, and ``-1`` for the columns. A dimension that
+                is left out is static: every other size of it compiles
+                another graph of the model. With any dynamic dimension, the
+                number of estimators of a batch is dynamic as well, except
+                that a batch of one estimator has a graph of its own. ``()``
+                makes all sizes of the model static.
+            kwargs: Keyword arguments passed to :func:`torch.compile`, see
+                :func:`~sdm.models.base.compile.compile_component`.
+
+        Returns:
+            The compiled function, which is called like :meth:`predict`.
+        """
+        if not set(dynamic_dims) <= {-2, -1}:
+            raise ValueError(
+                f"'dynamic_dims' must hold -2 (rows) and -1 (columns) only "
+                f"(got {dynamic_dims})"
+            )
+        # The model takes tables of shape `[E, R, D]`, whose estimators (-3)
+        # follow the estimator batch size, not the query.
+        dims = (-3, *dynamic_dims) if dynamic_dims else ()
+        models = {
+            task: partial(
+                _call_with_dynamic_dims,
+                compile_component(model, **kwargs),
+                dims,
+            )
+            for task, model in self.models.items()
+        }
+        output = partial(
+            _transform_output_compiled,
+            compile_component(
+                _transform_quantiles, **({"dynamic": True} | kwargs)
             ),
-            # Do not order kernels for the sizes of the first fit, which would
-            # cost time and memory after fits of other sizes.
-            torch._inductor.config.patch(reorder_for_peak_memory=False),
-        ]
+        )
+        predict = partial(
+            self._predict,
+            features=compile_features(**kwargs),
+            models=models,
+            output=output,
+        )
+        return repeat_single_rows(predict, self.predict)
 
     def _load_from_pretrained(
         self,
@@ -382,3 +445,82 @@ class _KumoTabular(torch.nn.Module):
         )
         x = self.row_project(x)
         return self.icl_block(x=x, y=y, train_size=train_size)
+
+
+def _transform_output_compiled(
+    transform_quantiles: Callable[..., TableTensor],
+    recipe_execution: RecipeExecution,
+    outs: Sequence[TableTensor],
+    *,
+    invert: bool,
+) -> TableTensor:
+    # Only the quantiles of regression: a graph would specialize on the
+    # classes, which each fit orders per estimator.
+    if not invert or any(
+        out.active_stypes != {Stype.numerical}
+        or out.numerical_columns != _QUANTILE_COLUMNS
+        for out in outs
+    ):
+        return _transform_output(recipe_execution, outs, invert=invert)
+    # Plain tensors: the outputs of one estimator batch share blocks, on which
+    # a graph would specialize. It would also specialize on where in the
+    # output of its batch an estimator starts, so the others are copies.
+    return transform_quantiles(
+        recipe_execution,
+        [
+            out.numerical.clone()
+            if out.numerical.storage_offset()
+            else out.numerical
+            for out in outs
+        ],
+    )
+
+
+def _transform_quantiles(
+    recipe_execution: RecipeExecution,
+    outs: Sequence[Tensor],  # [..., R, 999]
+) -> TableTensor:
+    tables = [
+        # Not `Stype.numerical`, which the code of a graph that builds the
+        # table cannot name.
+        TableTensor(columns={"numerical": _QUANTILE_COLUMNS}, numerical=out)
+        for out in outs
+    ]
+    return _transform_output(recipe_execution, tables, invert=True)
+
+
+def _call_with_dynamic_dims(
+    model: Callable[..., Tensor],
+    dynamic_dims: tuple[int, ...],
+    x: Tensor,  # [..., R, C]
+    y: Tensor,  # [..., R_context]
+    categorical_mask: Tensor,  # [..., C]
+    cache: Cache | None = None,
+) -> Tensor:  # [..., R, *]
+    batch = x.size()[:-2]
+    categorical_mask = categorical_mask.expand(*batch, -1)
+    if len(batch) > 1:
+        # One batch dimension for the estimators of a batch and the members
+        # of ECOC, so that the graph of estimator batches serves them.
+        def flatten(tensor: Tensor) -> Tensor:
+            if tensor.size()[: len(batch)] != batch:
+                return tensor
+            return tensor.reshape(batch.numel(), *tensor.size()[len(batch) :])
+
+        x, categorical_mask = flatten(x), flatten(categorical_mask)
+        # Without views, on whose bases a graph would specialize.
+        y = flatten(y).detach()
+        if cache is not None:
+            cache = cache._apply_tensor(lambda t: flatten(t).detach())
+    # A copy, as a graph specializes on whether the mask is a view.
+    categorical_mask = categorical_mask.clone()
+    # The dimensions of the inputs and those of the fitted cache that follow
+    # the tables, see `Cache._record`. Copies of the cache carry no marks, so
+    # every call marks them.
+    _mark_dynamic(x, {-3: -3, -2: -2, -1: -1}, dynamic_dims)
+    _mark_dynamic(y, {-3: -2}, dynamic_dims)
+    _mark_dynamic(categorical_mask, {-3: -2, -1: -1}, dynamic_dims)
+    if cache is not None:
+        cache._mark_dynamic(dynamic_dims)
+    out = model(x=x, y=y, categorical_mask=categorical_mask, cache=cache)
+    return out.reshape(*batch, *out.size()[-2:])
