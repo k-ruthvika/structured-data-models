@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Self
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple, Self
 
 import torch
 from torch import Tensor
@@ -14,6 +14,27 @@ from sdm import Stype, TableTensor
 
 if TYPE_CHECKING:
     from sdm.processing import Sequential
+
+
+class TensorOp(NamedTuple):
+    r"""A transform of a numerical block as a function of plain tensors.
+
+    ``fn(x, *args)`` maps ``x``, the tensor of the numerical columns of a
+    table with shape ``[..., R, C]`` of ``R`` rows and ``C`` columns, to the
+    transformed block of the same rows. Compiled code is reused only while
+    ``fn`` and the Python values in ``args`` stay the same: pass settings of
+    the processor, *e.g.*, a bound or a dtype, as Python values, and whatever
+    depends on the fitted data, *e.g.*, statistics or column indices, as
+    tensors.
+
+    Args:
+        fn: The function, shared by all fits, *e.g.*, defined at module
+            level.
+        args: The settings and the fitted tensors.
+    """
+
+    fn: Callable[..., Tensor]
+    args: tuple[Any, ...] = ()
 
 
 class Processor(torch.nn.Module, abc.ABC):
@@ -162,6 +183,18 @@ class Processor(torch.nn.Module, abc.ABC):
     @abc.abstractmethod
     def _transform(self, table: TableTensor) -> TableTensor:
         pass
+
+    def _tensor_op(self) -> TensorOp | None:
+        r"""Return the :class:`TensorOp` of :meth:`transform`, or ``None``.
+
+        Implement it if the transform only maps the numerical block and keeps
+        its columns, so that it can run on plain tensors, *e.g.*, compiled.
+        Its fitted tensors lead with the batch dimensions of the fitted
+        table, of which each ensemble member takes its own. A transform that
+        changes columns or differs between ensemble members implements
+        :meth:`~sdm.processing.EnsembleProcessor._member_tensor_ops` instead.
+        """
+        return None
 
     def _fit_transform(
         self,
